@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Optional
 
 import typer
 from rich.console import Console
@@ -52,10 +51,10 @@ def profiles_cmd() -> None:
 
 @app.command("warm")
 def warm_cmd(
-    embed_model: Optional[str] = typer.Option(
+    embed_model: str | None = typer.Option(
         "nomic-embed-text", "--embed", "-e", help="Embedding model to warm"
     ),
-    chat_model: Optional[str] = typer.Option(
+    chat_model: str | None = typer.Option(
         None, "--chat", "-c", help="Chat/generate model to warm"
     ),
     all_models: bool = typer.Option(False, "--all", help="Warm every local Ollama model"),
@@ -91,13 +90,18 @@ def index_cmd(
     path: Path = typer.Argument(..., help="File or directory to index"),
     out: Path = typer.Option(Path("./data/index"), "--out", "-o", help="Output index path"),
     embed_model: str = typer.Option("nomic-embed-text", "--embed", "-e"),
-    bit_width: Optional[int] = typer.Option(None, "--bits", help="Override bit width (2 or 4)"),
+    bit_width: int | None = typer.Option(None, "--bits", help="Override bit width (2 or 4)"),
     keep_alive: str = typer.Option("30m", "--keep-alive", "-k"),
     no_warm: bool = typer.Option(False, "--no-warm", help="Skip Ollama preload"),
     cache_dir: Path = typer.Option(DEFAULT_CACHE, "--cache-dir", help="Embedding cache directory"),
-    no_cache: bool = typer.Option(False, "--no-cache", help="Disable embedding cache"),
+    no_cache: bool = typer.Option(False, "--no-cache", help="Disable embedding/answer disk caches"),
     rebuild: bool = typer.Option(
         False, "--rebuild", help="Re-embed even if chunk checksum already indexed"
+    ),
+    purge_missing: bool = typer.Option(
+        False,
+        "--purge-missing",
+        help="Remove indexed sources that are no longer in the input path",
     ),
     host: str = typer.Option("http://127.0.0.1:11434", "--host"),
 ) -> None:
@@ -116,16 +120,16 @@ def index_cmd(
 
         existing = LLMIndexing.load(out)
 
-    caches = None if no_cache else CacheHub.default(cache_dir)
+    caches: CacheHub | bool = CacheHub.disabled() if no_cache else CacheHub.default(cache_dir)
     with DocumentIndexer(
         embed_model=embed_model,
         host=host,
         bit_width=bit_width,
         warm=not no_warm,
         keep_alive=keep_alive,
-        caches=caches,
-        cache_dir=None if caches else None,
+        caches=caches,  # type: ignore[arg-type]
         skip_unchanged=not rebuild,
+        purge_missing=purge_missing,
         index=existing,
     ) as indexer:
         if path.is_dir():
@@ -138,6 +142,7 @@ def index_cmd(
     console.print(
         f"[green]Indexed[/green] files={stats.files} chunks={stats.chunks} "
         f"vectors={stats.vectors} skipped={stats.skipped_unchanged} "
+        f"removed_stale={stats.removed_stale} "
         f"embed_hits={stats.embed_hits} embed_misses={stats.embed_misses} "
         f"dim={stats.dim} bits={stats.bit_width} warmed={stats.warmed}"
     )
@@ -149,7 +154,7 @@ def search_cmd(
     index_path: Path = typer.Argument(..., help="Path to saved index"),
     query: str = typer.Argument(..., help="Search query"),
     k: int = typer.Option(5, "--k", "-k"),
-    embed_model: Optional[str] = typer.Option(None, "--embed", "-e"),
+    embed_model: str | None = typer.Option(None, "--embed", "-e"),
     keep_alive: str = typer.Option("30m", "--keep-alive"),
     cache_dir: Path = typer.Option(DEFAULT_CACHE, "--cache-dir"),
     host: str = typer.Option("http://127.0.0.1:11434", "--host"),
@@ -191,7 +196,7 @@ def ask_cmd(
     index_path: Path = typer.Argument(..., help="Path to saved index"),
     query: str = typer.Argument(..., help="Question"),
     k: int = typer.Option(3, "--k"),
-    embed_model: Optional[str] = typer.Option(None, "--embed", "-e"),
+    embed_model: str | None = typer.Option(None, "--embed", "-e"),
     chat_model: str = typer.Option("llama3.2:3b", "--chat", "-c"),
     keep_alive: str = typer.Option("30m", "--keep-alive"),
     mode: str = typer.Option(
@@ -201,6 +206,7 @@ def ask_cmd(
         help="fast=<500ms extractive (default) | generate=LLM (may exceed budget)",
     ),
     budget_ms: int = typer.Option(500, "--budget-ms", help="Latency budget in milliseconds"),
+    no_cache: bool = typer.Option(False, "--no-cache", help="Disable embedding/answer disk caches"),
     cache_dir: Path = typer.Option(DEFAULT_CACHE, "--cache-dir"),
     host: str = typer.Option("http://127.0.0.1:11434", "--host"),
 ) -> None:
@@ -208,6 +214,7 @@ def ask_cmd(
     if mode not in ("fast", "generate"):
         console.print("[red]mode must be 'fast' or 'generate'[/red]")
         raise typer.Exit(2)
+    caches: CacheHub | bool = CacheHub.disabled() if no_cache else CacheHub.default(cache_dir)
     with RAGEngine.load(
         index_path,
         embed_model=embed_model,
@@ -215,7 +222,7 @@ def ask_cmd(
         host=host,
         keep_alive=keep_alive,
         warm=True,
-        cache_dir=cache_dir,
+        caches=caches,  # type: ignore[arg-type]
         mode=mode,  # type: ignore[arg-type]
         budget_ms=budget_ms,
     ) as engine:

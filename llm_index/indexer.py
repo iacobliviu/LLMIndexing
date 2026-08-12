@@ -2,16 +2,18 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Iterable, Sequence
+from typing import Literal
 
-from llm_index.cache import CacheHub, embed_with_cache
+from typing_extensions import Self
+
+from llm_index.cache import CacheHub, embed_with_cache, resolve_caches
 from llm_index.chunking import Chunk, chunk_text
 from llm_index.index import LLMIndexing
 from llm_index.ollama import OllamaClient, OllamaWarmer
 from llm_index.profiles import ModelProfile, get_profile, is_embedding_profile
-
 
 _TEXT_SUFFIXES = {".txt", ".md", ".markdown", ".rst", ".csv", ".json", ".py", ".ts", ".js"}
 
@@ -22,6 +24,7 @@ class IndexStats:
     chunks: int = 0
     vectors: int = 0
     skipped_unchanged: int = 0
+    removed_stale: int = 0
     embed_hits: int = 0
     embed_misses: int = 0
     embed_model: str = ""
@@ -37,8 +40,10 @@ class DocumentIndexer:
 
     Speedups over bare LLMIndexing ingest:
     - durable embedding cache (skip Ollama for unchanged chunk text)
-    - checksum dedup against an existing index (incremental re-index)
+    - source-aware incremental re-index (evict stale chunks per source)
     - search-cache wiring on the live LLMIndexing
+
+    Pass ``caches=False`` to disable durable caches (``--no-cache``).
     """
 
     embed_model: str = "nomic-embed-text"
@@ -47,8 +52,9 @@ class DocumentIndexer:
     warm: bool = True
     keep_alive: str | None = None
     cache_dir: str | Path | None = None
-    caches: CacheHub | None = None
+    caches: CacheHub | Literal[False] | None = None
     skip_unchanged: bool = True
+    purge_missing: bool = False
     client: OllamaClient | None = None
     profile: ModelProfile | None = None
     index: LLMIndexing | None = None
@@ -59,8 +65,7 @@ class DocumentIndexer:
             self.client = OllamaClient(host=self.host)
             self._owns_client = True
 
-        if self.caches is None:
-            self.caches = CacheHub.default(self.cache_dir)
+        self.caches = resolve_caches(self.caches, self.cache_dir)
 
         profile = self.profile or get_profile(self.embed_model)
         if not is_embedding_profile(profile):
@@ -69,31 +74,60 @@ class DocumentIndexer:
                 "Pass an embedding model (e.g. nomic-embed-text)."
             )
 
-        # Probe dim from Ollama when unknown / mismatched tags.
-        if profile.dim <= 0 or profile.name != self.embed_model.split(":", 1)[0]:
-            if self.client.is_alive():
-                dim = self.client.probe_embedding_dim(
-                    self.embed_model,
-                    keep_alive=self.keep_alive or profile.keep_alive,
-                )
-                profile = get_profile(self.embed_model, dim=dim)
+        # Probe dim for unknown / zero-dim / tag-mismatched models.
+        base = self.embed_model.split(":", 1)[0]
+        needs_probe = profile.dim <= 0 or profile.name.split(":", 1)[0] != base
+        # Also probe unknown defaults that landed on 768 with a custom name.
+        if (needs_probe or (
+            profile.notes.startswith("Unknown model") and self.client.is_alive()
+        )) and self.client.is_alive():
+            dim = self.client.probe_embedding_dim(
+                self.embed_model,
+                keep_alive=self.keep_alive or profile.keep_alive,
+            )
+            profile = get_profile(self.embed_model, dim=dim)
 
         if self.bit_width is not None:
             profile = profile.with_overrides(bit_width=self.bit_width)
 
         self.profile = profile
+        assert isinstance(self.caches, CacheHub)
+
         if self.index is None:
-            self.index = LLMIndexing(profile=profile, search_cache=self.caches.search)
-        elif self.index.search_cache is None:
-            self.index.search_cache = self.caches.search
+            self.index = LLMIndexing(
+                profile=profile,
+                search_cache=self.caches.search,
+                answer_cache=self.caches.answer,
+            )
+        else:
+            self._assert_compatible(self.index, profile)
+            if self.index.search_cache is None and self.caches.search is not None:
+                self.index.search_cache = self.caches.search
+            if self.index.answer_cache is None and self.caches.answer is not None:
+                self.index.answer_cache = self.caches.answer
+
+    @staticmethod
+    def _assert_compatible(index: LLMIndexing, profile: ModelProfile) -> None:
+        idx_base = index.profile.name.split(":", 1)[0]
+        new_base = profile.name.split(":", 1)[0]
+        if index.profile.dim != profile.dim:
+            raise ValueError(
+                f"Existing index dim={index.profile.dim} does not match "
+                f"embedder dim={profile.dim}. Rebuild with --rebuild or a new --out path."
+            )
+        if idx_base != new_base:
+            raise ValueError(
+                f"Existing index model={index.profile.name!r} does not match "
+                f"embedder={profile.name!r}. Rebuild with --rebuild or a new --out path."
+            )
 
     def close(self) -> None:
-        if self.caches is not None:
+        if self.caches is not None and isinstance(self.caches, CacheHub):
             self.caches.save_stats()
         if self._owns_client and self.client is not None:
             self.client.close()
 
-    def __enter__(self) -> "DocumentIndexer":
+    def __enter__(self) -> Self:
         return self
 
     def __exit__(self, *exc: object) -> None:
@@ -121,7 +155,7 @@ class DocumentIndexer:
             self.client is not None
             and self.profile is not None
             and self.index is not None
-            and self.caches is not None
+            and isinstance(self.caches, CacheHub)
         )
         warmed = self.ensure_warm()
 
@@ -136,7 +170,7 @@ class DocumentIndexer:
             all_chunks.extend(parts)
             next_id += len(parts)
 
-        if not all_chunks:
+        if not all_chunks and not self.purge_missing:
             return IndexStats(
                 files=len(texts),
                 embed_model=self.embed_model,
@@ -145,36 +179,53 @@ class DocumentIndexer:
                 warmed=warmed,
             )
 
-        # Incremental: skip chunks whose checksum is already in the index.
-        skipped = 0
-        if self.skip_unchanged:
-            fresh: list[Chunk] = []
-            seen: set[str] = set()
-            for chunk in all_chunks:
-                if chunk.checksum in seen:
-                    skipped += 1
-                    continue
-                seen.add(chunk.checksum)
-                if self.index.known_checksum(chunk.checksum) is not None:
-                    skipped += 1
-                    continue
-                fresh.append(chunk)
-            all_chunks = fresh
+        removed_stale = 0
+        # Per-source: drop prior ids when the source's chunk set changed.
+        chunks_by_source: dict[str, list[Chunk]] = {}
+        for chunk in all_chunks:
+            chunks_by_source.setdefault(chunk.source, []).append(chunk)
 
-        if not all_chunks:
+        incoming_sources = set(srcs)
+        if self.purge_missing:
+            for old_src in list(self.index.sources()):
+                if old_src not in incoming_sources:
+                    removed_stale += self.index.remove_source(old_src)
+
+        skipped = 0
+        to_embed: list[Chunk] = []
+        for source, parts in chunks_by_source.items():
+            new_checksums = {c.checksum for c in parts}
+            existing_ids = self.index.ids_for_source(source)
+            existing_checksums: set[str] = set()
+            for eid in existing_ids:
+                meta = self.index._docs.get(eid, {})
+                cs = meta.get("checksum")
+                if isinstance(cs, str):
+                    existing_checksums.add(cs)
+
+            if self.skip_unchanged and new_checksums == existing_checksums and existing_ids:
+                skipped += len(parts)
+                continue
+
+            # Source changed (or first time): remove old rows, then re-add.
+            if existing_ids:
+                removed_stale += self.index.remove_source(source)
+            to_embed.extend(parts)
+
+        if not to_embed:
             return IndexStats(
                 files=len(texts),
                 chunks=0,
                 vectors=0,
                 skipped_unchanged=skipped,
+                removed_stale=removed_stale,
                 embed_model=self.embed_model,
                 dim=self.profile.dim,
                 bit_width=self.profile.bit_width,
                 warmed=warmed,
             )
 
-        # Asymmetric task prefixes + embedding cache (disk+RAM).
-        embed_inputs = [self.profile.format_document(c.text) for c in all_chunks]
+        embed_inputs = [self.profile.format_document(c.text) for c in to_embed]
         vectors, embed_meta = embed_with_cache(
             self.client,
             self.embed_model,
@@ -184,18 +235,19 @@ class DocumentIndexer:
             batch_size=self.profile.embed_batch_size,
         )
 
-        # Optional TQ+ calibration when the installed LLMIndexing supports it.
-        if vectors.shape[0] > 0:
+        if vectors.shape[0] > 0 and len(self.index) == 0:
+            # Calibrate only on first bulk populate when engine is empty.
             sample_n = min(self.profile.calibrate_sample, vectors.shape[0])
             self.index.calibrate(vectors[:sample_n])
 
-        ids = self.index.add(vectors, documents=[c.to_meta() for c in all_chunks])
+        ids = self.index.add(vectors, documents=[c.to_meta() for c in to_embed])
         self.caches.save_stats()
         return IndexStats(
             files=len(texts),
-            chunks=len(all_chunks),
+            chunks=len(to_embed),
             vectors=len(ids),
             skipped_unchanged=skipped,
+            removed_stale=removed_stale,
             embed_hits=embed_meta["hits"],
             embed_misses=embed_meta["misses"],
             embed_model=self.embed_model,
@@ -218,7 +270,12 @@ class DocumentIndexer:
                 continue
         return self.index_texts(texts, sources=sources)
 
-    def index_directory(self, directory: str | Path, *, recursive: bool = True) -> IndexStats:
+    def index_directory(
+        self,
+        directory: str | Path,
+        *,
+        recursive: bool = True,
+    ) -> IndexStats:
         root = Path(directory)
         if not root.is_dir():
             raise FileNotFoundError(directory)

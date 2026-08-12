@@ -2,24 +2,27 @@
 
 Default ``mode="fast"`` builds an extractive answer from LLMIndexing hits
 (no chat-model round-trip). Local LLM generation typically takes multiple
-seconds, so it is opt-in via ``mode="generate"`` with an optional latency
-budget that falls back to extractive when exceeded.
+seconds on CPU, so ``mode="generate"`` rarely meets a 500ms budget and falls
+back to extractive when time runs out.
 """
 
 from __future__ import annotations
 
 import re
 import time
-from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeout
+from collections.abc import Sequence
+from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import TimeoutError as FuturesTimeout
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Literal, Sequence
+from typing import Any, Literal
 
-from llm_index.cache import CacheHub, embed_with_cache
+from typing_extensions import Self
+
+from llm_index.cache import CacheHub, embed_with_cache, resolve_caches
 from llm_index.index import LLMIndexing, SearchHit
 from llm_index.ollama import OllamaClient, OllamaWarmer, normalize_keep_alive
 from llm_index.profiles import get_profile
-
 
 DEFAULT_SYSTEM = (
     "You are a careful assistant. Answer using only the provided context. "
@@ -27,8 +30,6 @@ DEFAULT_SYSTEM = (
 )
 
 AnswerMode = Literal["fast", "generate"]
-
-# Hard target for the default fast path.
 DEFAULT_BUDGET_MS = 500
 
 
@@ -71,7 +72,6 @@ def extractive_answer(query: str, hits: list[SearchHit], *, max_chars: int = 480
             scored.append((score, sent))
 
     if not scored:
-        # Fallback: lead of the best chunk.
         best = " ".join((hits[0].text or "").split())
         return best[:max_chars] + ("…" if len(best) > max_chars else "")
 
@@ -104,11 +104,10 @@ class RAGEngine:
     keep_alive: str | int | None = "30m"
     system: str = DEFAULT_SYSTEM
     warm: bool = True
-    # Default mode hits the <500ms SLA without waiting on chat generation.
     mode: AnswerMode = "fast"
     budget_ms: int = DEFAULT_BUDGET_MS
     cache_dir: str | Path | None = None
-    caches: CacheHub | None = None
+    caches: CacheHub | Literal[False] | None = None
     client: OllamaClient | None = None
     _owns_client: bool = field(default=False, init=False, repr=False)
     _warmed: bool = field(default=False, init=False, repr=False)
@@ -118,15 +117,17 @@ class RAGEngine:
         if self.client is None:
             self.client = OllamaClient(host=self.host)
             self._owns_client = True
-        if self.caches is None:
-            self.caches = CacheHub.default(self.cache_dir)
-        if self.index.search_cache is None:
+        self.caches = resolve_caches(self.caches, self.cache_dir)
+        assert isinstance(self.caches, CacheHub)
+        if self.index.search_cache is None and self.caches.search is not None:
             self.index.search_cache = self.caches.search
+        elif self.caches.search is None:
+            pass
         else:
             self.caches.search = self.index.search_cache
-        if self.warm:
-            # Warm embed immediately so the first ask stays inside budget.
-            self.ensure_warm(chat=self.mode == "generate")
+        if self.index.answer_cache is None and self.caches.answer is not None:
+            self.index.answer_cache = self.caches.answer
+        # Do NOT warm here — defer until a cache miss needs embeds/generation.
 
     @classmethod
     def load(
@@ -139,10 +140,11 @@ class RAGEngine:
         warm: bool = True,
         keep_alive: str | int | None = "30m",
         cache_dir: str | Path | None = None,
-        caches: CacheHub | None = None,
+        caches: CacheHub | Literal[False] | None = None,
+        client: OllamaClient | None = None,
         mode: AnswerMode = "fast",
         budget_ms: int = DEFAULT_BUDGET_MS,
-    ) -> "RAGEngine":
+    ) -> RAGEngine:
         index = LLMIndexing.load(path)
         return cls(
             index=index,
@@ -153,17 +155,18 @@ class RAGEngine:
             keep_alive=keep_alive,
             cache_dir=cache_dir,
             caches=caches,
+            client=client,
             mode=mode,
             budget_ms=budget_ms,
         )
 
     def close(self) -> None:
-        if self.caches is not None:
+        if isinstance(self.caches, CacheHub):
             self.caches.save_stats()
         if self._owns_client and self.client is not None:
             self.client.close()
 
-    def __enter__(self) -> "RAGEngine":
+    def __enter__(self) -> Self:
         return self
 
     def __exit__(self, *exc: object) -> None:
@@ -183,7 +186,7 @@ class RAGEngine:
         return results
 
     def _embed_query(self, query: str) -> tuple[Any, bool]:
-        assert self.client is not None and self.caches is not None
+        assert self.client is not None and isinstance(self.caches, CacheHub)
         embed_profile = self.index.profile
         if embed_profile.name.split(":", 1)[0] != self.embed_model.split(":", 1)[0]:
             embed_profile = get_profile(self.embed_model)
@@ -214,19 +217,26 @@ class RAGEngine:
         budget_ms: int | None = None,
     ) -> RAGAnswer:
         """Answer a question. Default ``mode=\"fast\"`` targets <500ms."""
-        assert self.client is not None and self.caches is not None
+        assert self.client is not None and isinstance(self.caches, CacheHub)
         t0 = time.perf_counter()
         use_mode: AnswerMode = mode or self.mode
         budget = self.budget_ms if budget_ms is None else budget_ms
+        index_fp = self.index.fingerprint()
 
-        cache_key = self.caches.answer.key(
-            mode=use_mode,
-            query=query,
-            k=k,
-            embed_model=self.embed_model,
-            chat_model=self.chat_model if use_mode == "generate" else "extractive",
-        )
-        cached = self.caches.answer.get(cache_key)
+        if self.caches.answer is not None:
+            cache_key = self.caches.answer.key(
+                mode=use_mode,
+                query=query,
+                k=k,
+                embed_model=self.embed_model,
+                chat_model=self.chat_model if use_mode == "generate" else "extractive",
+                index_fp=index_fp,
+            )
+            cached = self.caches.answer.get(cache_key)
+        else:
+            cache_key = ""
+            cached = None
+
         if cached is not None:
             hits = [
                 SearchHit(
@@ -234,7 +244,7 @@ class RAGEngine:
                     score=float(h["score"]),
                     text=str(h.get("text", "")),
                     source=str(h.get("source", "")),
-                    meta=h.get("meta") or {},
+                    meta=dict(h.get("meta") or {}),
                 )
                 for h in cached.get("hits", [])
             ]
@@ -260,7 +270,10 @@ class RAGEngine:
         if use_mode == "fast":
             answer = extractive_answer(query, hits)
         else:
-            answer, prompt_chars = self._generate_with_budget(query, hits, budget_ms=budget)
+            elapsed_ms = (time.perf_counter() - t0) * 1000
+            answer, prompt_chars = self._generate_with_budget(
+                query, hits, budget_ms=budget, elapsed_ms=elapsed_ms
+            )
 
         latency = (time.perf_counter() - t0) * 1000
         result = RAGAnswer(
@@ -275,27 +288,28 @@ class RAGEngine:
             latency_ms=latency,
             within_budget=latency <= budget,
         )
-        self.caches.answer.put(
-            cache_key,
-            {
-                "answer": result.answer,
-                "prompt_chars": result.prompt_chars,
-                "hits": [
-                    {
-                        "id": h.id,
-                        "score": h.score,
-                        "text": h.text,
-                        "source": h.source,
-                        "meta": {
-                            k: v
-                            for k, v in (h.meta or {}).items()
-                            if isinstance(v, (str, int, float, bool)) or v is None
-                        },
-                    }
-                    for h in hits
-                ],
-            },
-        )
+        if self.caches.answer is not None and cache_key:
+            self.caches.answer.put(
+                cache_key,
+                {
+                    "answer": result.answer,
+                    "prompt_chars": result.prompt_chars,
+                    "hits": [
+                        {
+                            "id": h.id,
+                            "score": h.score,
+                            "text": h.text,
+                            "source": h.source,
+                            "meta": {
+                                mk: mv
+                                for mk, mv in (h.meta or {}).items()
+                                if isinstance(mv, (str, int, float, bool)) or mv is None
+                            },
+                        }
+                        for h in hits
+                    ],
+                },
+            )
         self.caches.save_stats()
         return result
 
@@ -305,8 +319,9 @@ class RAGEngine:
         hits: list[SearchHit],
         *,
         budget_ms: int,
+        elapsed_ms: float = 0.0,
     ) -> tuple[str, int]:
-        """Try LLM generation; fall back to extractive if over budget."""
+        """Try LLM generation with remaining budget; else extractive fallback."""
         assert self.client is not None
         context = self._format_context(hits, max_chars=900)
         prompt = (
@@ -315,8 +330,10 @@ class RAGEngine:
             "Answer in one or two short sentences:"
         )
         chat_ka = self.keep_alive or get_profile(self.chat_model).keep_alive
-        # Leave headroom for embed/search already spent (~100-200ms typical).
-        remaining = max(50, budget_ms) / 1000.0
+        remaining_ms = max(0.0, budget_ms - elapsed_ms)
+        # Skip generate entirely when almost no budget left (CPU LLMs need seconds).
+        if remaining_ms < 80:
+            return extractive_answer(query, hits), len(prompt)
 
         def _call() -> str:
             return self.client.generate(  # type: ignore[union-attr]
@@ -334,7 +351,7 @@ class RAGEngine:
         try:
             with ThreadPoolExecutor(max_workers=1) as pool:
                 fut = pool.submit(_call)
-                text = fut.result(timeout=remaining)
+                text = fut.result(timeout=remaining_ms / 1000.0)
             return text.strip(), len(prompt)
         except (FuturesTimeout, Exception):  # noqa: BLE001
             return extractive_answer(query, hits), len(prompt)

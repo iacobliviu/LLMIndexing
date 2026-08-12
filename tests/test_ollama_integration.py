@@ -21,10 +21,10 @@ def _ollama_reachable() -> bool:
         return False
 
 
-pytestmark = pytest.mark.skipif(
-    not _ollama_reachable(),
-    reason="Ollama is not running",
-)
+pytestmark = [
+    pytest.mark.integration,
+    pytest.mark.skipif(not _ollama_reachable(), reason="Ollama is not running"),
+]
 
 
 def test_warm_embed() -> None:

@@ -15,9 +15,10 @@ import hashlib
 import json
 import threading
 from collections import OrderedDict
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Iterable, Sequence
+from typing import Any, Literal
 
 import numpy as np
 
@@ -196,7 +197,7 @@ class SearchCache:
         h.update(b"|")
         h.update(str(self._epoch).encode())
         if allowlist is not None:
-            al = np.asarray(sorted(set(int(x) for x in allowlist)), dtype=np.uint64)
+            al = np.asarray(sorted({int(x) for x in allowlist}), dtype=np.uint64)
             h.update(al.tobytes())
         return h.hexdigest()
 
@@ -257,9 +258,28 @@ class AnswerCache:
         self._mem: OrderedDict[str, dict[str, Any]] = OrderedDict()
         self.stats = CacheStats()
         self._lock = threading.RLock()
+        self._epoch = 0
 
-    def key(self, *, mode: str, query: str, k: int, embed_model: str, chat_model: str) -> str:
-        return _sha256_text("ans", mode, query.strip().lower(), str(k), embed_model, chat_model)
+    def key(
+        self,
+        *,
+        mode: str,
+        query: str,
+        k: int,
+        embed_model: str,
+        chat_model: str,
+        index_fp: str = "",
+    ) -> str:
+        return _sha256_text(
+            "ans",
+            mode,
+            query.strip().lower(),
+            str(k),
+            embed_model,
+            chat_model,
+            index_fp,
+            str(self._epoch),
+        )
 
     def _path(self, key: str) -> Path | None:
         if self.disk_dir is None:
@@ -306,10 +326,17 @@ class AnswerCache:
             self._mem.popitem(last=False)
             self.stats.evictions += 1
 
+    def invalidate(self) -> None:
+        """Drop memory entries and bump epoch so stale disk keys stop matching."""
+        with self._lock:
+            self._mem.clear()
+            self._epoch += 1
+
     def clear(self, *, disk: bool = False) -> None:
         with self._lock:
             self._mem.clear()
             self.stats = CacheStats()
+            self._epoch += 1
             if disk and self.disk_dir is not None and self.disk_dir.exists():
                 for p in self.disk_dir.rglob("*.json"):
                     try:
@@ -320,42 +347,73 @@ class AnswerCache:
 
 @dataclass
 class CacheHub:
-    """Shared cache bundle used by indexer + RAG."""
+    """Shared cache bundle used by indexer + RAG.
 
-    embedding: EmbeddingCache = field(default_factory=EmbeddingCache)
-    search: SearchCache = field(default_factory=SearchCache)
-    answer: AnswerCache = field(default_factory=AnswerCache)
+    Pass ``CacheHub.disabled()`` (or ``caches=False`` to callers) to skip
+    durable embedding/answer caches entirely — never opens ``~/.cache/llm-index``.
+    """
+
+    embedding: EmbeddingCache | None = None
+    search: SearchCache | None = field(default_factory=SearchCache)
+    answer: AnswerCache | None = None
+    enabled: bool = True
 
     @classmethod
-    def default(cls, cache_dir: str | Path | None = None) -> "CacheHub":
+    def default(cls, cache_dir: str | Path | None = None) -> CacheHub:
         root = Path(cache_dir).expanduser() if cache_dir else Path.home() / ".cache" / "llm-index"
         return cls(
             embedding=EmbeddingCache(memory_size=8192, disk_dir=root),
             search=SearchCache(max_size=1024),
             answer=AnswerCache(memory_size=2048, disk_dir=root),
+            enabled=True,
+        )
+
+    @classmethod
+    def disabled(cls) -> CacheHub:
+        """No disk caches; ephemeral search LRU only."""
+        return cls(
+            embedding=None,
+            search=SearchCache(max_size=256),
+            answer=None,
+            enabled=False,
         )
 
     def stats(self) -> dict[str, Any]:
         return {
-            "embedding": self.embedding.stats.as_dict(),
-            "search": self.search.stats.as_dict(),
-            "answer": self.answer.stats.as_dict(),
-            "disk_dir": str(self.embedding.disk_dir) if self.embedding.disk_dir else None,
+            "enabled": self.enabled,
+            "embedding": self.embedding.stats.as_dict() if self.embedding else None,
+            "search": self.search.stats.as_dict() if self.search else None,
+            "answer": self.answer.stats.as_dict() if self.answer else None,
+            "disk_dir": str(self.embedding.disk_dir)
+            if self.embedding and self.embedding.disk_dir
+            else None,
         }
 
     def clear(self, *, disk: bool = False) -> None:
-        self.embedding.clear(disk=disk)
-        self.search.clear()
-        self.answer.clear(disk=disk)
+        if self.embedding is not None:
+            self.embedding.clear(disk=disk)
+        if self.search is not None:
+            self.search.clear()
+        if self.answer is not None:
+            self.answer.clear(disk=disk)
 
     def save_stats(self) -> None:
-        if self.embedding.disk_dir is None:
+        if self.embedding is None or self.embedding.disk_dir is None:
             return
         path = self.embedding.disk_dir / "stats.json"
         try:
             path.write_text(json.dumps(self.stats(), indent=2), encoding="utf-8")
         except OSError:
             pass
+
+
+def resolve_caches(caches: CacheHub | Literal[False] | None, cache_dir: str | Path | None = None) -> CacheHub:
+    """Normalize caller cache args: None→default, False→disabled, hub→as-is."""
+    if caches is False:
+        return CacheHub.disabled()
+    if caches is None:
+        return CacheHub.default(cache_dir)
+    return caches
 
 
 def embed_with_cache(

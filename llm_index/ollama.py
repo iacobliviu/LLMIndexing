@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import time
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
-from typing import Any, Iterable, Sequence
+from typing import Any
 
 import httpx
 import numpy as np
+from typing_extensions import Self
 
 from llm_index.profiles import ModelProfile, get_profile
 
@@ -60,7 +62,7 @@ class OllamaClient:
             client.close()
             self._client = None  # type: ignore[assignment]
 
-    def __enter__(self) -> "OllamaClient":
+    def __enter__(self) -> Self:
         return self
 
     def __exit__(self, *exc: object) -> None:
@@ -242,7 +244,7 @@ class OllamaWarmer:
         if self._owns_client:
             self.client.close()
 
-    def __enter__(self) -> "OllamaWarmer":
+    def __enter__(self) -> Self:
         return self
 
     def __exit__(self, *exc: object) -> None:

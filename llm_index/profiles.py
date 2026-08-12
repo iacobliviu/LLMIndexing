@@ -29,7 +29,7 @@ class ModelProfile:
     query_prefix: str = ""
     notes: str = ""
 
-    def with_overrides(self, **kwargs: object) -> "ModelProfile":
+    def with_overrides(self, **kwargs: object) -> ModelProfile:
         return replace(self, **kwargs)
 
     def format_document(self, text: str) -> str:

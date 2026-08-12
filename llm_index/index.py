@@ -3,14 +3,15 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Sequence
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any
 
 import numpy as np
 
 from llm_index.backend import LLMIndexingEngine
-from llm_index.cache import SearchCache
+from llm_index.cache import AnswerCache, SearchCache, _sha256_text
 from llm_index.profiles import ModelProfile, get_profile
 
 # On-disk suffix for the LLMIndexing engine payload (+ legacy .tvim fallback).
@@ -98,10 +99,12 @@ class LLMIndexing:
     profile: ModelProfile
     path: Path | None = None
     search_cache: SearchCache | None = field(default=None, repr=False)
+    answer_cache: AnswerCache | None = field(default=None, repr=False)
     _index: Any = field(init=False, repr=False)
     _docs: dict[int, dict[str, Any]] = field(default_factory=dict, repr=False)
     _next_id: int = field(default=1, repr=False)
     _checksum_to_id: dict[str, int] = field(default_factory=dict, repr=False)
+    _source_to_ids: dict[str, list[int]] = field(default_factory=dict, repr=False)
 
     def __post_init__(self) -> None:
         if self.profile.dim <= 0:
@@ -114,18 +117,51 @@ class LLMIndexing:
             dim=self.profile.dim, bit_width=self.profile.bit_width
         )
         self._warm_kernels()
-        self._rebuild_checksum_map()
+        self._rebuild_maps()
 
-    def _rebuild_checksum_map(self) -> None:
+    def _rebuild_maps(self) -> None:
         self._checksum_to_id = {}
+        self._source_to_ids = {}
         for doc_id, meta in self._docs.items():
             cs = meta.get("checksum")
             if isinstance(cs, str) and cs:
                 self._checksum_to_id[cs] = int(doc_id)
+            src = meta.get("source")
+            if isinstance(src, str) and src:
+                self._source_to_ids.setdefault(src, []).append(int(doc_id))
+
+    def _rebuild_checksum_map(self) -> None:
+        self._rebuild_maps()
+
+    def fingerprint(self) -> str:
+        """Stable-ish identity for answer-cache scoping."""
+        return _sha256_text(
+            str(self.path or ""),
+            self.profile.name,
+            str(self.profile.dim),
+            str(self.profile.bit_width),
+            str(self._next_id),
+            str(len(self._docs)),
+        )
 
     def _invalidate_caches(self) -> None:
         if self.search_cache is not None:
             self.search_cache.invalidate()
+        if self.answer_cache is not None:
+            self.answer_cache.invalidate()
+
+    def ids_for_source(self, source: str) -> list[int]:
+        return list(self._source_to_ids.get(source, []))
+
+    def remove_source(self, source: str) -> int:
+        """Remove all chunks previously indexed from ``source``. Returns count."""
+        ids = self.ids_for_source(source)
+        if ids:
+            self.remove(ids)
+        return len(ids)
+
+    def sources(self) -> list[str]:
+        return sorted(self._source_to_ids.keys())
 
     @classmethod
     def for_model(
@@ -135,14 +171,14 @@ class LLMIndexing:
         dim: int | None = None,
         bit_width: int | None = None,
         path: str | Path | None = None,
-    ) -> "LLMIndexing":
+    ) -> LLMIndexing:
         profile = get_profile(model, dim=dim)
         if bit_width is not None:
             profile = profile.with_overrides(bit_width=bit_width)
         return cls(profile=profile, path=Path(path) if path else None)
 
     @classmethod
-    def load(cls, path: str | Path) -> "LLMIndexing":
+    def load(cls, path: str | Path) -> LLMIndexing:
         root = Path(path)
         if root.suffix == ".json":
             meta_path = root
@@ -167,11 +203,13 @@ class LLMIndexing:
         obj.profile = profile
         obj.path = index_path
         obj.search_cache = SearchCache(max_size=1024)
+        obj.answer_cache = None
         obj._docs = {int(k): v for k, v in meta.get("docs", {}).items()}
         obj._next_id = int(meta.get("next_id", 1))
         obj._checksum_to_id = {}
+        obj._source_to_ids = {}
         obj._index = LLMIndexingEngine.load(str(index_path))
-        obj._rebuild_checksum_map()
+        obj._rebuild_maps()
         obj._warm_kernels()
         return obj
 
@@ -224,10 +262,15 @@ class LLMIndexing:
                 raise ValueError("documents length must match number of vectors")
             for i, doc in zip(ids_arr.tolist(), documents):
                 meta = dict(doc)
+                # Prefer engine id over chunk-local packing id in sidecar.
+                meta["id"] = int(i)
                 self._docs[int(i)] = meta
                 cs = meta.get("checksum")
                 if isinstance(cs, str) and cs:
                     self._checksum_to_id[cs] = int(i)
+                src = meta.get("source")
+                if isinstance(src, str) and src:
+                    self._source_to_ids.setdefault(src, []).append(int(i))
 
         self._invalidate_caches()
         return [int(i) for i in ids_arr.tolist()]
@@ -237,14 +280,22 @@ class LLMIndexing:
             id_list = [ids]
         else:
             id_list = list(ids)
+        if not hasattr(self._index, "remove"):
+            raise RuntimeError("Underlying LLMIndexing engine does not support remove()")
         for i in id_list:
-            if hasattr(self._index, "remove"):
-                self._index.remove(int(i))
+            self._index.remove(int(i))
             meta = self._docs.pop(int(i), None)
             if meta:
                 cs = meta.get("checksum")
                 if isinstance(cs, str) and self._checksum_to_id.get(cs) == int(i):
                     self._checksum_to_id.pop(cs, None)
+                src = meta.get("source")
+                if isinstance(src, str) and src in self._source_to_ids:
+                    self._source_to_ids[src] = [
+                        x for x in self._source_to_ids[src] if x != int(i)
+                    ]
+                    if not self._source_to_ids[src]:
+                        self._source_to_ids.pop(src, None)
         self._invalidate_caches()
 
     def known_checksum(self, checksum: str) -> int | None:
@@ -265,23 +316,43 @@ class LLMIndexing:
         return True
 
     def sync(self, path: str | Path | None = None) -> Path | None:
-        """Incremental durable save when the engine supports ``sync``; else None."""
+        """Incremental durable save of engine + metadata sidecar when supported."""
         sync = getattr(self._index, "sync", None)
-        if not callable(sync):
-            return None
         target = Path(path) if path is not None else self.path
         if target is None:
             raise ValueError("No path provided for sync()")
-        index_path, _ = _resolve_index_paths(target)
-        # Always sync to the modern .lli name when creating new files.
-        if not index_path.exists() and index_path.suffix == _LEGACY_SUFFIX:
-            index_path = index_path.with_suffix(_INDEX_SUFFIX)
+
         if target.is_dir() or not target.suffix:
+            target.mkdir(parents=True, exist_ok=True)
             index_path = Path(target) / f"index{_INDEX_SUFFIX}"
-            index_path.parent.mkdir(parents=True, exist_ok=True)
-        sync(str(index_path))
+            meta_path = Path(target) / "index.meta.json"
+        elif target.suffix in (_INDEX_SUFFIX, _LEGACY_SUFFIX):
+            index_path = target.with_suffix(_INDEX_SUFFIX)
+            meta_path = target.with_suffix(".meta.json")
+        else:
+            index_path = target.with_suffix(_INDEX_SUFFIX)
+            meta_path = target.with_suffix(".meta.json")
+
+        index_path.parent.mkdir(parents=True, exist_ok=True)
+        if callable(sync):
+            sync(str(index_path))
+        else:
+            self._index.write(str(index_path))
+        self._persist_meta(meta_path)
         self.path = index_path
+        self._invalidate_caches()
         return index_path
+
+    def _persist_meta(self, meta_path: Path) -> None:
+        payload = {
+            "profile": asdict(self.profile),
+            "next_id": self._next_id,
+            "docs": {str(k): v for k, v in self._docs.items()},
+            "count": len(self._docs),
+            "engine": "LLMIndexing",
+        }
+        with meta_path.open("w", encoding="utf-8") as f:
+            json.dump(payload, f, ensure_ascii=False, indent=2)
 
     def __contains__(self, doc_id: object) -> bool:
         if not isinstance(doc_id, (int, np.integer)):
@@ -339,7 +410,7 @@ class LLMIndexing:
                     score=float(score),
                     text=str(meta.get("text", "")),
                     source=str(meta.get("source", "")),
-                    meta=meta,
+                    meta=dict(meta),
                 )
             )
 
@@ -365,18 +436,9 @@ class LLMIndexing:
 
         index_path.parent.mkdir(parents=True, exist_ok=True)
         self._index.write(str(index_path))
-
-        payload = {
-            "profile": asdict(self.profile),
-            "next_id": self._next_id,
-            "docs": {str(k): v for k, v in self._docs.items()},
-            "count": len(self._docs),
-            "engine": "LLMIndexing",
-        }
-        with meta_path.open("w", encoding="utf-8") as f:
-            json.dump(payload, f, ensure_ascii=False, indent=2)
-
+        self._persist_meta(meta_path)
         self.path = index_path
+        self._invalidate_caches()
         return index_path
 
     @property

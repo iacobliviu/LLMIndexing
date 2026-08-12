@@ -4,12 +4,10 @@ from __future__ import annotations
 
 from pathlib import Path
 
-import numpy as np
+import pytest
 
-from llm_index.cache import CacheHub
-from llm_index.index import LLMIndexing
-from llm_index.rag import RAGEngine, extractive_answer
 from llm_index.index import SearchHit
+from llm_index.rag import extractive_answer
 
 
 def test_extractive_answer_picks_relevant_sentence() -> None:
@@ -30,19 +28,18 @@ def test_extractive_answer_picks_relevant_sentence() -> None:
     assert "compresses" in ans.lower()
 
 
+@pytest.mark.integration
 def test_ask_fast_under_budget(tmp_path: Path) -> None:
     """With cached embeddings, fast mode must stay under 500ms."""
-    index = LLMIndexing.for_model("nomic-embed-text")
-    rng = np.random.default_rng(0)
-    # Build a tiny synthetic index — ask will still go through Ollama for embed
-    # unless we seed the embedding cache. Seed via CacheHub after first miss
-    # is hard without Ollama; instead mock by putting extractive-only path:
-    # retrieve needs real embeds. Skip if Ollama down.
+    from llm_index.cache import CacheHub
+    from llm_index.index import LLMIndexing
+    from llm_index.indexer import DocumentIndexer
     from llm_index.ollama import OllamaClient
+    from llm_index.rag import RAGEngine
 
     with OllamaClient() as client:
         if not client.is_alive():
-            return
+            pytest.skip("Ollama is not running")
 
     docs = [
         {
@@ -61,9 +58,8 @@ def test_ask_fast_under_budget(tmp_path: Path) -> None:
             "checksum": "c2",
         },
     ]
-    # Embed via real Ollama once, then reuse cache for timed asks.
     caches = CacheHub.default(tmp_path / "cache")
-    from llm_index.indexer import DocumentIndexer
+    index = LLMIndexing.for_model("nomic-embed-text")
 
     with DocumentIndexer(
         embed_model="nomic-embed-text",
@@ -82,15 +78,13 @@ def test_ask_fast_under_budget(tmp_path: Path) -> None:
         warm=True,
         keep_alive="30m",
     ) as rag:
-        # Warm / fill caches outside the timed window.
         _ = rag.ask("What is LLMIndexing?", k=2, mode="fast")
-        # Timed request (answer may be cached → should be << 500ms)
         r1 = rag.ask("What is LLMIndexing?", k=2, mode="fast")
         assert r1.latency_ms < 500, f"cached ask too slow: {r1.latency_ms}ms"
         assert r1.within_budget
+        assert r1.cache_hit is True
         assert "LLMIndexing" in r1.answer or "quant" in r1.answer.lower()
 
-        # Fresh question still under budget in fast mode (embed+search+extract).
         r2 = rag.ask("Why does Ollama warming matter?", k=2, mode="fast")
         assert r2.latency_ms < 500, f"fast ask too slow: {r2.latency_ms}ms"
         assert r2.within_budget

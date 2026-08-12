@@ -12,11 +12,14 @@ warming.
 ## Install
 
 ```bash
-cd /Users/iacobliviu/work/llm-index
+cd llm-index
 python3 -m venv .venv
 source .venv/bin/activate
 pip install -e ".[dev]"
 ```
+
+Default `ask` targets **sub-500ms** with extractive answers. `mode=generate`
+rarely meets that budget on CPU and falls back to extractive when time runs out.
 
 ## Quick start
 

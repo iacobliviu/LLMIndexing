@@ -92,7 +92,7 @@ def chunk_text(
         start = char_cursor
         end = start + len(body)
         cid = start_id + len(chunks)
-        digest = hashlib.sha1(body.encode("utf-8")).hexdigest()[:16]
+        digest = hashlib.sha1(f"{source}\0{body}".encode()).hexdigest()[:16]
         chunks.append(
             Chunk(id=cid, text=body, source=source, start=start, end=end, checksum=digest)
         )

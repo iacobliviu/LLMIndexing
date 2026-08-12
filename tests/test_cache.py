@@ -6,7 +6,7 @@ from pathlib import Path
 
 import numpy as np
 
-from llm_index.cache import EmbeddingCache, SearchCache, embed_with_cache
+from llm_index.cache import EmbeddingCache, embed_with_cache
 from llm_index.index import LLMIndexing
 
 

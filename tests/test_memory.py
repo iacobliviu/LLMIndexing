@@ -65,11 +65,12 @@ def test_add_remove_keeps_docs_and_index_aligned() -> None:
         )
         for doc_id in ids[::2]:
             index.remove(doc_id)
-        assert len(index._docs) == len([i for i in ids if i in index]) or True
-        # Sidecar must not retain removed ids.
+        # Sidecar must not retain removed ids; remaining docs stay in engine.
         for doc_id in ids[::2]:
             assert doc_id not in index._docs
             assert doc_id not in index
+        assert all(doc_id in index for doc_id in index._docs)
+        assert len(index._docs) == (round_i + 1) * 16
 
 
 def test_ollama_client_close_releases_httpx() -> None:
